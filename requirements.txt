@@ -2,4 +2,11 @@ apache-airflow[postgres,mongo,password,crypto]==2.8.1
 pymongo[srv]==4.6.1
 psycopg2-binary==2.9.9
 python-dotenv==1.0.0
-pandas==2.1.4  # Opcional para transformaciones complejas
+pandas==2.1.4
+pandas_schema==0.3.6
+tenacity==8.2.3
+apache-airflow-providers-postgres==5.10.0
+apache-airflow-providers-mongo==4.0.0
+apache-airflow-providers-hashicorp==3.6.1
+apache-airflow-providers-slack==8.6.0
+apache-airflow-providers-amazon==8.16.0

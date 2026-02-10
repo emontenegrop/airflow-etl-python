@@ -1,56 +1,470 @@
-# docker-compose.yml
-version: '3.8'
+x-airflow-common:
+  &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  environment:
+    &airflow-common-env
+    TZ: America/Guayaquil
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: America/Guayaquil
+    AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: America/Guayaquil
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@pgbouncer:6432/airflow
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://airflow:${AIRFLOW_DB_PASSWORD}@postgres:5432/airflow
+    AIRFLOW__CELERY__BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    AIRFLOW__CORE__FERNET_KEY: ${FERNET_KEY}
+    AIRFLOW__CORE__SECRET_KEY: ${SECRET_KEY}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${WEB_SECRET_KEY}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "False"
+    AIRFLOW__WEBSERVER__EXPOSE_HOSTNAME: "False"
+    AIRFLOW__WEBSERVER__EXPOSE_STACKTRACE: "False"
+    AIRFLOW__LOGGING__REMOTE_LOGGING: "True"
+    AIRFLOW__LOGGING__REMOTE_BASE_LOG_FOLDER: "s3://${S3_LOG_BUCKET}/${ENVIRONMENT}/${BRANCH}"
+    AIRFLOW__LOGGING__REMOTE_LOG_CONN_ID: "aws_default"
+    AIRFLOW__WEBSERVER__AUTHENTICATE: "True"
+    AIRFLOW__WEBSERVER__RBAC: "True"
+    AIRFLOW__WEBSERVER__SESSION_LIFETIME_MINUTES: "60"
+    AIRFLOW__WEBSERVER__WORKERS: "4"
+    AIRFLOW__WEBSERVER__WORKER_CLASS: "gthread"
+    AIRFLOW__WEBSERVER__WORKER_TIMEOUT: "120"
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+    AIRFLOW__SCHEDULER__MAX_DAGRUNS_PER_LOOP_TO_SCHEDULE: "20"
+    AIRFLOW__SCHEDULER__PARSING_PROCESSES: "4"
+    AIRFLOW__SCHEDULER__SCHEDULE_AFTER_TASK_EXECUTION: "False"
+    AIRFLOW__SCHEDULER__USE_ROW_LEVEL_LOCKING: "True"
+    # Seguridad específica para entornos gubernamentales
+    AIRFLOW__CORE__MASK_SECRETS_IN_LOGS: "True"
+    AIRFLOW__CORE__ALLOWED_DESERIALIZATION_CLASSES: "airflow\\.operators\\..*,airflow\\.sensors\\..*,airflow\\.providers\\..*"
+    AIRFLOW__WEBSERVER__COOKIE_SAMESITE: "Lax"
+    AIRFLOW__WEBSERVER__COOKIE_SECURE: "True"
+    AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX: "True"
+    AIRFLOW__WEBSERVER__PROXY_FIX_X_FOR: "1"
+    AIRFLOW__WEBSERVER__PROXY_FIX_X_PROTO: "1"
+    AIRFLOW__WEBSERVER__PROXY_FIX_X_HOST: "1"
+    AIRFLOW__WEBSERVER__PROXY_FIX_X_PORT: "1"
+    AIRFLOW__WEBSERVER__PROXY_FIX_X_PREFIX: "1"
+    # Secrets backend - Vault
+    AIRFLOW__SECRETS__BACKEND: "airflow.providers.hashicorp.secrets.vault.VaultBackend"
+    AIRFLOW__SECRETS__BACKEND_KWARGS: '{"url": "http://vault:8200", "token": "${VAULT_TOKEN}", "mount_point": "airflow", "kv_engine_version": 2}'
+    # SMTP para alertas
+    AIRFLOW__SMTP__SMTP_HOST: ${SMTP_HOST}
+    AIRFLOW__SMTP__SMTP_PORT: ${SMTP_PORT}
+    AIRFLOW__SMTP__SMTP_USER: ${SMTP_USER}
+    AIRFLOW__SMTP__SMTP_PASSWORD: ${SMTP_PASSWORD}
+    AIRFLOW__SMTP__SMTP_MAIL_FROM: ${SMTP_MAIL_FROM}
+    AIRFLOW__SMTP__SMTP_STARTTLS: "True"
+    AIRFLOW__SMTP__SMTP_SSL: "False"
+    # Elasticsearch logging
+    AIRFLOW__ELASTICSEARCH__HOST: "http://elasticsearch:9200"
+    AIRFLOW__ELASTICSEARCH__LOG_ID_TEMPLATE: "{dag_id}-{task_id}-{execution_date}-{try_number}"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./plugins:/opt/airflow/plugins
+    - ./config:/opt/airflow/config
+    - ./logs:/opt/airflow/logs
+  user: "airflow"
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    mongo-primary:
+      condition: service_healthy
+  networks:
+    - airflow-net
+
 services:
+  # ============================================================
+  # BASES DE DATOS
+  # ============================================================
+
+  # PostgreSQL - Metadata de Airflow
   postgres:
-    image: postgres:15
+    image: postgres:14-alpine
     environment:
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
+      TZ: America/Guayaquil
       POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./init-sql:/docker-entrypoint-initdb.d
     ports:
       - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - airflow-net
 
-  mongo:
-    image: mongo:6
+  # PostgreSQL - Datos de negocio (separado de metadata)
+  postgres-business:
+    image: postgres:14-alpine
     environment:
-      MONGO_INITDB_ROOT_USERNAME: admin
-      MONGO_INITDB_ROOT_PASSWORD: admin123
+      TZ: America/Guayaquil
+      POSTGRES_DB: etl_data
+      POSTGRES_USER: etl_user
+      POSTGRES_PASSWORD: ${POSTGRES_BUSINESS_PASSWORD}
+    volumes:
+      - postgres_business_data:/var/lib/postgresql/data
+      - ./init-sql-business:/docker-entrypoint-initdb.d
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U etl_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # MongoDB Replica Set - Primary
+  mongo-primary:
+    image: mongo:6.0
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        mkdir -p /opt/keyfile
+        cp /tmp/mongo-keyfile /opt/keyfile/mongo-keyfile
+        chmod 400 /opt/keyfile/mongo-keyfile
+        chown mongodb:mongodb /opt/keyfile/mongo-keyfile
+        exec mongod --replSet rs0 --auth --keyFile /opt/keyfile/mongo-keyfile --bind_ip_all --wiredTigerCacheSizeGB 2
+    environment:
+      TZ: America/Guayaquil
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+      MONGO_INITDB_DATABASE: etl_source
+    volumes:
+      - mongo_primary_data:/data/db
+      - ./mongo-keyfile:/tmp/mongo-keyfile:ro
     ports:
       - "27017:27017"
-    volumes:
-      - mongo_data:/data/db
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh --quiet -u $${MONGO_INITDB_ROOT_USERNAME} -p $${MONGO_INITDB_ROOT_PASSWORD} --authenticationDatabase admin
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - airflow-net
 
+  # MongoDB Replica Set - Secondary
+  mongo-secondary:
+    image: mongo:6.0
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        mkdir -p /opt/keyfile
+        cp /tmp/mongo-keyfile /opt/keyfile/mongo-keyfile
+        chmod 400 /opt/keyfile/mongo-keyfile
+        chown mongodb:mongodb /opt/keyfile/mongo-keyfile
+        exec mongod --replSet rs0 --auth --keyFile /opt/keyfile/mongo-keyfile --bind_ip_all --wiredTigerCacheSizeGB 2
+    environment:
+      TZ: America/Guayaquil
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+    volumes:
+      - mongo_secondary_data:/data/db
+      - ./mongo-keyfile:/tmp/mongo-keyfile:ro
+    depends_on:
+      - mongo-primary
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # MongoDB Replica Set - Arbiter
+  mongo-arbiter:
+    image: mongo:6.0
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        mkdir -p /opt/keyfile
+        cp /tmp/mongo-keyfile /opt/keyfile/mongo-keyfile
+        chmod 400 /opt/keyfile/mongo-keyfile
+        chown mongodb:mongodb /opt/keyfile/mongo-keyfile
+        exec mongod --replSet rs0 --auth --keyFile /opt/keyfile/mongo-keyfile --bind_ip_all --wiredTigerCacheSizeGB 0.5
+    environment:
+      TZ: America/Guayaquil
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+    volumes:
+      - mongo_arbiter_data:/data/db
+      - ./mongo-keyfile:/tmp/mongo-keyfile:ro
+    depends_on:
+      - mongo-primary
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # Redis para Celery (con persistencia y autenticación)
+  redis:
+    image: redis:7-alpine
+    environment:
+      TZ: America/Guayaquil
+    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes --save 60 1
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # ============================================================
+  # AIRFLOW SERVICES
+  # ============================================================
+
+  # Airflow Init - Inicializa la DB y crea el usuario admin
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create \
+          --username admin \
+          --firstname Admin \
+          --lastname xxx \
+          --role Admin \
+          --email admin@xxxx.ec \
+          --password admin2025QH
+        echo "Init completed successfully"
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@postgres:5432/airflow
+    restart: "no"
+
+  # Webserver
   airflow-webserver:
-    image: apache/airflow:2.8.1
+    <<: *airflow-common
     command: webserver
     ports:
       - "8080:8080"
-    environment:
-      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
-      - AIRFLOW__CORE__LOAD_EXAMPLES=False
-    volumes:
-      - ./dags:/opt/airflow/dags
-      - ./config:/opt/airflow/config
-      - ./logs:/opt/airflow/logs
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
     depends_on:
-      - postgres
-      - mongo
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - airflow-net
 
+  # Scheduler
   airflow-scheduler:
-    image: apache/airflow:2.8.1
+    <<: *airflow-common
     command: scheduler
-    environment:
-      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-    volumes:
-      - ./dags:/opt/airflow/dags
-      - ./config:/opt/airflow/config
-      - ./logs:/opt/airflow/logs
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname $$HOSTNAME"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
     depends_on:
-      - airflow-webserver
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - airflow-net
+
+  # Workers Celery escalables horizontalmente
+  airflow-worker:
+    <<: *airflow-common
+    command: celery worker
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A airflow.executors.celery_executor.app inspect ping -d $${HOSTNAME}"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    deploy:
+      replicas: 3
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - airflow-net
+
+  # Flower para monitoreo de workers Celery
+  flower:
+    <<: *airflow-common
+    command: celery flower
+    ports:
+      - "5555:5555"
+    environment:
+      <<: *airflow-common-env
+      FLOWER_BASIC_AUTH: "${FLOWER_USER}:${FLOWER_PASSWORD}"
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - airflow-net
+
+  # ============================================================
+  # INFRAESTRUCTURA DE SOPORTE
+  # ============================================================
+
+  # PgBouncer - Connection pooling
+  pgbouncer:
+    image: pgbouncer/pgbouncer:latest
+    environment:
+      TZ: America/Guayaquil
+      DATABASES_HOST: postgres
+      DATABASES_PORT: "5432"
+      DATABASES_USER: airflow
+      DATABASES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+      DATABASES_DBNAME: airflow
+      PGBOUNCER_POOL_MODE: transaction
+      PGBOUNCER_MAX_CLIENT_CONN: "1000"
+      PGBOUNCER_DEFAULT_POOL_SIZE: "50"
+      PGBOUNCER_LISTEN_PORT: "6432"
+    ports:
+      - "6432:6432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # HashiCorp Vault - Gestión de secretos (modo producción con file storage)
+  vault:
+    image: hashicorp/vault:1.14
+    cap_add:
+      - IPC_LOCK
+    environment:
+      TZ: America/Guayaquil
+      VAULT_ADDR: http://0.0.0.0:8200
+      VAULT_API_ADDR: http://vault:8200
+    volumes:
+      - vault_data:/vault/data
+      - ./vault/config:/vault/config:ro
+    command: vault server -config=/vault/config/vault.hcl
+    ports:
+      - "8200:8200"
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # ============================================================
+  # MONITOREO Y OBSERVABILIDAD
+  # ============================================================
+
+  # Elasticsearch para logging centralizado
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    environment:
+      - TZ=America/Guayaquil
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # PostgreSQL Exporter para Prometheus
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    environment:
+      TZ: America/Guayaquil
+      DATA_SOURCE_NAME: "postgresql://airflow:${AIRFLOW_DB_PASSWORD}@postgres:5432/airflow?sslmode=disable"
+    ports:
+      - "9187:9187"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # MongoDB Exporter para Prometheus
+  mongo-exporter:
+    image: percona/mongodb_exporter:0.40
+    environment:
+      TZ: America/Guayaquil
+    command:
+      - --mongodb.uri=mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo-primary:27017/admin?authSource=admin
+      - --collect-all
+    ports:
+      - "9216:9216"
+    depends_on:
+      - mongo-primary
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # Prometheus - Métricas
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    environment:
+      TZ: America/Guayaquil
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.retention.time=30d'
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+    networks:
+      - airflow-net
+
+  # Grafana - Dashboards
+  grafana:
+    image: grafana/grafana:10.2.0
+    environment:
+      TZ: America/Guayaquil
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    networks:
+      - airflow-net
 
 volumes:
   postgres_data:
-  mongo_data:
+  postgres_business_data:
+  mongo_primary_data:
+  mongo_secondary_data:
+  mongo_arbiter_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  vault_data:
+  elasticsearch_data:
+
+networks:
+  airflow-net:
+    driver: bridge

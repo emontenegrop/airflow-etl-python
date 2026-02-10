@@ -1,0 +1,394 @@
+# dags/production/etl_mongo_postgres.py
+import json
+import logging
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional
+from airflow import DAG
+from airflow.decorators import task
+from airflow.models import Variable, Connection
+from airflow.providers.postgres.hooks.postgres import PostgresHook
+from airflow.providers.mongo.hooks.mongo import MongoHook
+from airflow.utils.task_group import TaskGroup
+from airflow.operators.python import get_current_context
+from airflow.exceptions import AirflowException
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+import psycopg2
+from psycopg2.extras import execute_values
+from pymongo.errors import PyMongoError
+import hashlib
+import socket
+
+# Configuración de logging con estándares ISO 27001
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+# Variables de configuración desde Airflow Variables (NO hardcodeadas)
+MONGO_CONN_ID = Variable.get("MONGO_CONN_ID", default_var="mongodb_primary")
+POSTGRES_CONN_ID = Variable.get("POSTGRES_CONN_ID", default_var="postgres_business")
+BATCH_SIZE = int(Variable.get("ETL_BATCH_SIZE", default_var="5000"))
+MAX_RETRIES = int(Variable.get("ETL_MAX_RETRIES", default_var="3"))
+
+default_args = {
+    "owner": "TICS - Edwin Montenegro Pérez",
+    "email": ["edwin.montenegro@emtechnology.ec", "tics@qemtechnology.ec"],
+    "email_on_failure": True,
+    "email_on_retry": False,
+    "retries": MAX_RETRIES,
+    "retry_delay": timedelta(minutes=5),
+    "retry_exponential_backoff": True,
+    "max_retry_delay": timedelta(minutes=30),
+    "depends_on_past": False,
+    "execution_timeout": timedelta(hours=2),
+    "on_failure_callback": lambda context: _alert_failure(context),
+}
+
+def _alert_failure(context):
+    """Alerta de fallo con registro de auditoría"""
+    from airflow.providers.slack.operators.slack import SlackAPIPostOperator
+    
+    task_instance = context.get("task_instance")
+    dag_id = context.get("dag_id")
+    execution_date = context.get("execution_date")
+    
+    # Obtener IP real del worker
+    try:
+        worker_ip = socket.gethostbyname(socket.gethostname())
+    except Exception:
+        worker_ip = "0.0.0.0"
+
+    # Registrar en tabla de auditoría
+    pg_hook = PostgresHook(postgres_conn_id=POSTGRES_CONN_ID)
+    pg_hook.run("""
+        INSERT INTO auditoria.auditoria_etl (
+            dag_id, task_id, execution_date, registros_procesados,
+            estado, mensaje_error, usuario_responsable, ip_origen
+        ) VALUES (%s, %s, %s, 0, 'FALLIDO', %s, %s, %s)
+    """, parameters=(
+        dag_id,
+        task_instance.task_id,
+        execution_date,
+        str(context.get("exception", "Error desconocido")),
+        "edwin.montenegro@emtechnology.ec",
+        worker_ip
+    ))
+    
+    # Enviar alerta a Slack/Teams (configurar webhook en Variables)
+    if Variable.get("SLACK_WEBHOOK_ETL", default_var=None):
+        SlackAPIPostOperator(
+            task_id="send_slack_alert",
+            slack_conn_id="slack_default",
+            text=f"🚨 DAG Fallido: {dag_id}\nTarea: {task_instance.task_id}\nFecha: {execution_date}\nError: {context.get('exception')}"
+        ).execute(context={})
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=4, max=10),
+    retry=retry_if_exception_type((PyMongoError, psycopg2.Error))
+)
+def _extract_batch(collection, query: Dict, skip: int, limit: int) -> List[Dict]:
+    """Extracción resiliente con paginación"""
+    try:
+        cursor = collection.find(query).skip(skip).limit(limit)
+        docs = list(cursor)
+        logger.info(f"Extraídos {len(docs)} documentos (skip={skip}, limit={limit})")
+        return docs
+    except PyMongoError as e:
+        logger.error(f"Error extrayendo batch: {str(e)}")
+        raise
+
+@task(
+    task_id="extract_mongo",
+    pool="mongo_pool",
+    pool_slots=1,
+    execution_timeout=timedelta(minutes=30)
+)
+def extract_mongo(**context) -> str:
+    """Extracción incremental con control de watermark"""
+    ti = context["ti"]
+    dag_run = context["dag_run"]
+    execution_date = context["execution_date"]
+    
+    # Obtener último watermark desde metadata
+    pg_hook = PostgresHook(postgres_conn_id=POSTGRES_CONN_ID)
+    last_watermark = pg_hook.get_first("""
+        SELECT MAX(ultima_ejecucion)
+        FROM auditoria.metadata_etl_watermarks
+        WHERE dag_id = %s AND tipo_fuente = 'mongodb'
+    """, parameters=(context["dag_id"],))
+    
+    last_watermark = last_watermark[0] if last_watermark and last_watermark[0] else execution_date - timedelta(days=7)
+    
+    # Conexión segura a MongoDB
+    mongo_hook = MongoHook(conn_id=MONGO_CONN_ID)
+    client = mongo_hook.get_conn()
+    db = client.get_database()
+    collection = db[Variable.get("MONGO_COLLECTION", default_var="datos_ciudadanos")]
+    
+    # Query incremental (ajustar según campo de timestamp en tu colección)
+    query = {
+        "fecha_actualizacion": {"$gt": last_watermark},
+        "estado": {"$ne": "eliminado"}  # GDPR: excluir registros marcados para eliminación
+    }
+    
+    # Contar total antes de extraer
+    total_docs = collection.count_documents(query)
+    logger.info(f"Total documentos a procesar: {total_docs}")
+    
+    if total_docs == 0:
+        ti.xcom_push(key="batch_count", value=0)
+        client.close()
+        return json.dumps([])
+    
+    # Extracción por batches
+    all_docs = []
+    for i in range(0, total_docs, BATCH_SIZE):
+        batch = _extract_batch(collection, query, i, BATCH_SIZE)
+        all_docs.extend(batch)
+        
+        # Progreso en logs
+        if (i + BATCH_SIZE) % (BATCH_SIZE * 5) == 0:
+            logger.info(f"Progreso: {min(i + BATCH_SIZE, total_docs)}/{total_docs} documentos")
+    
+    client.close()
+    
+    # Validación de integridad
+    if len(all_docs) != total_docs:
+        raise AirflowException(f"Inconsistencia en extracción: esperados {total_docs}, obtenidos {len(all_docs)}")
+    
+    ti.xcom_push(key="batch_count", value=len(all_docs))
+    ti.xcom_push(key="watermark", value=datetime.utcnow().isoformat())
+    
+    # Serializar con control de datos sensibles
+    serializable = []
+    for doc in all_docs:
+        clean_doc = _sanitize_document(doc)
+        serializable.append(clean_doc)
+    
+    return json.dumps(serializable, default=str)
+
+def _sanitize_document(doc: Dict) -> Dict:
+    """Sanitizar documento según política de datos sensibles"""
+    sensitive_fields = Variable.get("SENSITIVE_FIELDS", default_var="dni,cedula,password,clave").split(",")
+    
+    clean = {}
+    for k, v in doc.items():
+        if k in sensitive_fields:
+            # Hash para auditoría sin exponer dato sensible
+            clean[f"{k}_hash"] = hashlib.sha256(str(v).encode()).hexdigest() if v else None
+            clean[k] = "***REDACTADO***"
+        else:
+            clean[k] = v
+    
+    return clean
+
+@task(
+    task_id="transform_data",
+    pool="transform_pool",
+    execution_timeout=timedelta(minutes=45)
+)
+def transform_data(raw_data: str, **context) -> str:
+    """Transformación con validación de esquema y calidad de datos"""
+    import pandas as pd
+    from pandas_schema import Column, Schema
+    from pandas_schema.validation import CustomElementValidation
+    
+    data = json.loads(raw_data)
+    if not data:
+        logger.info("No hay datos para transformar")
+        return json.dumps([])
+    
+    df = pd.DataFrame(data)
+    
+    # Validación de esquema (ajustar según tu modelo de datos)
+    schema = Schema([
+        Column("cedula", [CustomElementValidation(lambda x: len(str(x)) in [10, 13], "Cédula inválida")]),
+        Column("nombre", [CustomElementValidation(lambda x: len(str(x)) > 0, "Nombre requerido")]),
+        Column("monto", [CustomElementValidation(lambda x: float(x) >= 0 if x else True, "Monto negativo inválido")]),
+    ])
+    
+    errors = schema.validate(df)
+    if errors:
+        error_msg = "\n".join([str(e) for e in errors[:10]])  # Primeros 10 errores
+        logger.warning(f"Errores de validación (muestra):\n{error_msg}")
+        
+        # Métrica para monitoreo
+        context["ti"].xcom_push(key="validation_errors", value=len(errors))
+        
+        # Filtrar registros inválidos (no fallar todo el DAG)
+        valid_indices = [i for i in range(len(df)) if i not in [e.row for e in errors]]
+        df = df.iloc[valid_indices].copy()
+        logger.info(f"Registros válidos después de filtrado: {len(df)}/{len(data)}")
+    
+    # Transformaciones específicas para 
+    df["nivel_"] = "municipal"
+    df["entidad"] = "xxxx"
+    df["fecha_proceso_etl"] = datetime.utcnow()
+    df["anio_fiscal"] = df["fecha_registro"].apply(lambda x: pd.to_datetime(x).year if pd.notnull(x) else datetime.now().year)
+    
+    # Clasificación de sensibilidad (LOPD Ecuador)
+    df["clasificacion_dato"] = df.apply(
+        lambda row: "ALTA" if any(str(row.get(col, "")).lower() in ["cedula", "dni"] for col in row.index) else "MEDIA",
+        axis=1
+    )
+    
+    return df.to_json(orient="records", default_handler=str)
+
+@task(
+    task_id="load_postgres",
+    pool="postgres_pool",
+    execution_timeout=timedelta(minutes=60)
+)
+def load_postgres(transformed_data: str, **context) -> Dict:
+    """Carga atómica con transacción y punto de control"""
+    data = json.loads(transformed_data)
+    if not data:
+        return {"records_loaded": 0, "status": "skipped"}
+    
+    pg_hook = PostgresHook(postgres_conn_id=POSTGRES_CONN_ID)
+    conn = pg_hook.get_conn()
+    cursor = conn.cursor()
+    
+    try:
+        # Iniciar transacción explícita
+        cursor.execute("BEGIN")
+        
+        # Crear tabla temporal para carga atómica
+        cursor.execute("""
+            CREATE TEMP TABLE staging_etl_data ON COMMIT DROP AS
+            SELECT * FROM datos_ciudadanos WHERE 1=0
+        """)
+        
+        # Preparar datos para inserción
+        records = [
+            (
+                d.get("cedula"), d.get("nombre"), d.get("apellido"),
+                float(d.get("monto", 0)), d.get("fecha_registro"),
+                d.get("clasificacion_dato"), context["dag_run"].run_id,
+                datetime.utcnow()
+            )
+            for d in data
+        ]
+        
+        # Inserción masiva con execute_values (rápido y seguro)
+        execute_values(cursor, """
+            INSERT INTO staging_etl_data 
+            (cedula, nombre, apellido, monto, fecha_registro, clasificacion_dato, dag_run_id, fecha_carga)
+            VALUES %s
+        """, records)
+        
+        # Upsert atómico con control de concurrencia
+        cursor.execute("""
+            INSERT INTO datos_ciudadanos 
+            (cedula, nombre, apellido, monto, fecha_registro, clasificacion_dato, dag_run_id, fecha_carga)
+            SELECT cedula, nombre, apellido, monto, fecha_registro, clasificacion_dato, dag_run_id, fecha_carga
+            FROM staging_etl_data
+            ON CONFLICT (cedula, fecha_registro) 
+            DO UPDATE SET
+                nombre = EXCLUDED.nombre,
+                apellido = EXCLUDED.apellido,
+                monto = EXCLUDED.monto,
+                clasificacion_dato = EXCLUDED.clasificacion_dato,
+                dag_run_id = EXCLUDED.dag_run_id,
+                fecha_carga = EXCLUDED.fecha_carga,
+                fecha_actualizacion = NOW()
+            WHERE datos_ciudadanos.fecha_carga < EXCLUDED.fecha_carga
+        """)
+        
+        # Actualizar watermark
+        watermark = context["ti"].xcom_pull(key="watermark", task_ids="extract_mongo")
+        cursor.execute("""
+            INSERT INTO auditoria.metadata_etl_watermarks (dag_id, tipo_fuente, ultima_ejecucion, registros_procesados)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (dag_id, tipo_fuente)
+            DO UPDATE SET ultima_ejecucion = EXCLUDED.ultima_ejecucion, registros_procesados = EXCLUDED.registros_procesados
+        """, (context["dag_id"], "mongodb", watermark, len(data)))
+        
+        # Commit transacción
+        conn.commit()
+        logger.info(f"Carga exitosa: {len(data)} registros procesados")
+        
+        return {
+            "records_loaded": len(data),
+            "status": "success",
+            "watermark": watermark
+        }
+        
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"Error en carga: {str(e)}")
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+@task(task_id="audit_log")
+def audit_log(load_result: Dict, **context):
+    """Registrar auditoría en tabla específica para cumplimiento normativo"""
+    if load_result["status"] == "skipped":
+        return "Auditoría omitida: sin datos procesados"
+    
+    # Obtener IP real del worker
+    try:
+        worker_ip = socket.gethostbyname(socket.gethostname())
+    except socket.gaierror:
+        worker_ip = "0.0.0.0"
+
+    pg_hook = PostgresHook(postgres_conn_id=POSTGRES_CONN_ID)
+    pg_hook.run("""
+        INSERT INTO auditoria.auditoria_etl (
+            dag_id, execution_date, task_id, registros_procesados,
+            estado, usuario_responsable, ip_origen, metadata
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    """, parameters=(
+        context["dag_id"],
+        context["execution_date"],
+        context["task_instance"].task_id,
+        load_result["records_loaded"],
+        "EXITOSO",
+        "edwin.montenegro@emtechnology.ec",
+        worker_ip,
+        json.dumps({
+            "watermark": load_result.get("watermark"),
+            "ambiente": Variable.get("ENVIRONMENT", "produccion"),
+            "hostname": socket.gethostname()
+        })
+    ))
+    
+    return f"Auditoría registrada: {load_result['records_loaded']} registros"
+
+with DAG(
+    dag_id="etl_mongo_postgres",
+    default_args=default_args,
+    description="ETL Producción: MongoDB → PostgreSQL con cumplimiento normativo Ecuador",
+    schedule_interval="0 2 * * *",  # Ejecución diaria a las 2 AM
+    start_date=datetime(2024, 1, 1),
+    catchup=False,
+    max_active_runs=1,  # Evitar concurrencia en tablas críticas
+    tags=["produccion", "gob", "xxxx", "etl", "normativo"],
+    doc_md="""
+    # ETL Producción
+    
+    ## Cumplimiento Normativo
+    - LOEI (Ley Orgánica de Transparencia y Acceso a la Información Pública)
+    - LOPD Ecuador (Protección de Datos Personales)
+    - ISO 27001 (Seguridad de la Información)
+    - Resolución 039-DAT-2021 
+    
+    ## Características de Producción
+    - Extracción incremental con watermark
+    - Redacción automática de datos sensibles
+    - Transacciones atómicas con rollback automático
+    - Auditoría completa de cada ejecución
+    - Monitoreo de calidad de datos
+    - Resiliencia con reintentos exponenciales
+    """
+) as dag:
+    
+    with TaskGroup(group_id="etl_pipeline") as etl_pipeline:
+        raw = extract_mongo()
+        transformed = transform_data(raw)
+        loaded = load_postgres(transformed)
+    
+    audit = audit_log(loaded)
+    
+    etl_pipeline >> audit

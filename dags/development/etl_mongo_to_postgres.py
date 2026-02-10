@@ -1,10 +1,10 @@
-# dags/etl_mongo_to_postgres.py
+# dags/development/etl_mongo_to_postgres.py
 from datetime import datetime, timedelta
 from airflow import DAG
 from airflow.operators.python import PythonOperator
-from pymongo import MongoClient
+from airflow.providers.mongo.hooks.mongo import MongoHook
+from airflow.providers.postgres.hooks.postgres import PostgresHook
 from psycopg2.extras import execute_values
-import psycopg2
 import json
 from bson import json_util
 
@@ -19,26 +19,18 @@ default_args = {
 
 def extract_from_mongo(**context):
     """Extrae datos de MongoDB y los guarda en XCom"""
-    client = MongoClient(
-        host='mongo',
-        port=27017,
-        username='admin',
-        password='admin123',
-        authSource='admin'
-    )
-    
-    db = client['mi_base']
+    # Conexión segura via Airflow Connections
+    mongo_hook = MongoHook(conn_id="mongodb_primary")
+    client = mongo_hook.get_conn()
+    db = client.get_database()
     collection = db['mi_coleccion']
-    
-    # Extraer últimos registros (ejemplo con timestamp)
+
     last_run = context['dag_run'].conf.get('last_run', None) if context['dag_run'].conf else None
     query = {'created_at': {'$gt': last_run}} if last_run else {}
-    
+
     documents = list(collection.find(query).limit(10000))
-    
-    # Convertir BSON a JSON serializable
     serializable_docs = json.loads(json_util.dumps(documents))
-    
+
     client.close()
     context['ti'].xcom_push(key='mongo_data', value=serializable_docs)
     return len(serializable_docs)
@@ -46,10 +38,9 @@ def extract_from_mongo(**context):
 def transform_data(**context):
     """Transforma los datos extraídos"""
     data = context['ti'].xcom_pull(key='mongo_data', task_ids='extract')
-    
+
     transformed = []
     for doc in data:
-        # Ejemplo de transformación
         transformed.append({
             'id': str(doc['_id']),
             'nombre': doc.get('nombre', '').upper(),
@@ -57,24 +48,19 @@ def transform_data(**context):
             'fecha_proceso': datetime.now().isoformat(),
             'fuente': 'mongodb'
         })
-    
+
     context['ti'].xcom_push(key='transformed_data', value=transformed)
     return len(transformed)
 
 def load_to_postgres(**context):
     """Carga datos transformados a PostgreSQL"""
     data = context['ti'].xcom_pull(key='transformed_data', task_ids='transform')
-    
-    conn = psycopg2.connect(
-        host='postgres',
-        port=5432,
-        dbname='destino_etl',
-        user='etl_user',
-        password='secure_password'
-    )
+
+    # Conexión segura via Airflow Connections
+    pg_hook = PostgresHook(postgres_conn_id="postgres_business")
+    conn = pg_hook.get_conn()
     cursor = conn.cursor()
-    
-    # Crear tabla si no existe
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS datos_transformados (
             id TEXT PRIMARY KEY,
@@ -84,8 +70,7 @@ def load_to_postgres(**context):
             fuente TEXT
         )
     """)
-    
-    # Insertar datos
+
     insert_query = """
         INSERT INTO datos_transformados (id, nombre, valor, fecha_proceso, fuente)
         VALUES %s
@@ -95,28 +80,28 @@ def load_to_postgres(**context):
             fecha_proceso = EXCLUDED.fecha_proceso,
             fuente = EXCLUDED.fuente
     """
-    
+
     values = [
         (d['id'], d['nombre'], d['valor'], d['fecha_proceso'], d['fuente'])
         for d in data
     ]
-    
+
     execute_values(cursor, insert_query, values)
     conn.commit()
-    
+
     cursor.close()
     conn.close()
-    
+
     return f"Cargados {len(data)} registros"
 
 with DAG(
-    'etl_mongo_to_postgres',
+    'dev_etl_mongo_to_postgres',
     default_args=default_args,
-    description='ETL: MongoDB → Transformación Python → PostgreSQL',
+    description='DEV ETL: MongoDB → Transformación Python → PostgreSQL',
     schedule_interval='@daily',
     start_date=datetime(2024, 1, 1),
     catchup=False,
-    tags=['etl', 'mongodb', 'postgres'],
+    tags=['development', 'etl', 'mongodb', 'postgres'],
 ) as dag:
 
     extract_task = PythonOperator(

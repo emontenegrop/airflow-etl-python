@@ -1,0 +1,38 @@
+# Archivos de entorno con secretos
+.env
+.env.*
+!.env.example
+
+# Claves y certificados
+*.pem
+*.key
+*.crt
+*.p12
+mongo-keyfile
+pgpass
+ssh_keys/
+
+# Logs de Airflow
+logs/
+
+# Datos de volúmenes Docker
+postgres_data/
+mongo_data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
